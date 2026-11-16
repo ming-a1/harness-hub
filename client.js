@@ -316,18 +316,44 @@ window.__ModuleLoader__.load({
 
     /** CSS attribute-value escaping for one panel label. */
     function cssLabel(label) {
-      return String(label).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      // A raw newline would end the attribute selector, so fold it to a space.
+      return String(label)
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/[\r\n\f]/g, ' ');
     }
 
-    /** Hides exactly the collected rows; shipped panels are never matched. */
+    /**
+     * Hides exactly the collected rows; shipped panels are never matched.
+     *
+     * Two DOM shapes must be covered, because the sidebar row is not stable
+     * across host releases:
+     *   - up to rc.2: `nav.panelList > button[aria-label]`
+     *   - rc.3+:      `nav.panelList > div.panelEntry > … > button[aria-label]`,
+     *                 where the element to hide is the wrapper (it owns the
+     *                 hover background and the unpin control).
+     * Our own glyph marks the nav we belong to in both shapes.
+     */
     function hideCss(rows) {
       if (rows.length === 0) return '';
-      const selectors = rows.map(
-        (row) =>
+      const selectors = [];
+      for (const row of rows) {
+        const label = cssLabel(panelLabel(row.label, row.id));
+        // rc.2 and earlier: the row itself is the button.
+        selectors.push(
           'nav:has(> button svg[data-hub-glyph]) > button[aria-label="' +
-          cssLabel(panelLabel(row.label, row.id)) +
-          '"]:not(:has(svg[data-hub-glyph]))',
-      );
+            label +
+            '"]:not(:has(svg[data-hub-glyph])):not([aria-haspopup])',
+        );
+        // rc.3+: hide the whole row wrapper, never the "more" anchor, and never
+        // ourselves. A panel label may coincide with the more/anchor label, so
+        // the haspopup guard is what keeps that menu reachable.
+        selectors.push(
+          'nav:has(svg[data-hub-glyph]) > *:has(button[aria-label="' +
+            label +
+            '"]):not(:has(svg[data-hub-glyph])):not(:has([aria-haspopup]))',
+        );
+      }
       return selectors.join(',') + '{display:none!important}';
     }
 
@@ -540,7 +566,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'layout'],
       apply,
     };
   },
