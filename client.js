@@ -512,7 +512,7 @@ window.__ModuleLoader__.load({
           return;
         }
         try {
-          const answer = await api.listBundles();
+          const answer = await api.listBundles({});
           const list = answer !== null && typeof answer === 'object' && answer.ok === true ? answer.value : undefined;
           if (!Array.isArray(list)) throw new Error(answer !== null && typeof answer === 'object' && answer.error ? String(answer.error) : 'listBundles');
           const items = list
