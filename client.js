@@ -620,7 +620,10 @@ window.__ModuleLoader__.load({
       const entries = [];
       for (const bundle of state.items) {
         const panel = panelForBundle(bundle, panelById);
-        if (panel !== undefined) claimed.add(panel.id);
+        // Only plugins that actually contribute a sidebar panel can be
+        // integrated or excluded; everything else is left off the list.
+        if (panel === undefined) continue;
+        claimed.add(panel.id);
         entries.push({
           key: 'bundle:' + bundle.name,
           name: bundle.name,
@@ -687,13 +690,9 @@ window.__ModuleLoader__.load({
                       { className: 'hub-manage-item' },
                       h('input', {
                         type: 'checkbox',
-                        disabled: entry.panel === undefined,
-                        checked: entry.panel === undefined ? false : !entry.panel.excluded,
-                        'data-plugin-id': entry.panel === undefined ? entry.name : entry.panel.id,
-                        onChange: (event) => {
-                          if (entry.panel === undefined) return;
-                          panels.setExcluded(entry.panel.id, !event.target.checked);
-                        },
+                        checked: !entry.panel.excluded,
+                        'data-plugin-id': entry.panel.id,
+                        onChange: (event) => panels.setExcluded(entry.panel.id, !event.target.checked),
                       }),
                       entry.icon !== ''
                         ? h('span', { className: 'hub-manage-icon' }, h('img', { src: entry.icon, alt: '' }))
@@ -705,7 +704,6 @@ window.__ModuleLoader__.load({
                             )
                           : null,
                       h('span', { className: 'hub-manage-name' }, entry.title),
-                      entry.panel === undefined ? h('span', { className: 'hub-manage-tag' }, t('manage.noPanel')) : null,
                       entry.enabled ? null : h('span', { className: 'hub-manage-tag' }, t('manage.disabled')),
                     ),
                     h('code', { className: 'hub-manage-id' }, entry.name),
