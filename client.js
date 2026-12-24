@@ -28,6 +28,12 @@ window.__ModuleLoader__.load({
       'tab.openStandalone': '单独打开',
       'tab.dragHint': '拖动排序（聚焦后 Alt+←/→ 移动）',
       'tab.unsupported': '这个面板需要宿主自己渲染（它声明了子插槽），无法内嵌。',
+      'manage.open': '管理',
+      'manage.done': '完成',
+      'manage.title': '管理集成的插件',
+      'manage.lead': '勾选要集成的插件。取消勾选的插件不集成：面板不会出现在页签里，侧栏里它自己的按钮会恢复显示。',
+      'manage.empty': '还没有其它插件注册侧栏面板。',
+      'manage.allExcluded': '所有插件都已排除，点右上角「管理」重新勾选。',
     };
 
     const EN = {
@@ -38,6 +44,12 @@ window.__ModuleLoader__.load({
       'tab.openStandalone': 'Open on its own',
       'tab.dragHint': 'Drag to reorder (focus and press Alt+←/→)',
       'tab.unsupported': 'This panel needs the host renderer (it declares child slots) and cannot be embedded.',
+      'manage.open': 'Manage',
+      'manage.done': 'Done',
+      'manage.title': 'Manage integrated plugins',
+      'manage.lead': 'Tick the plugins to integrate. An unticked plugin is left out: its panel gets no tab, and its own sidebar button comes back.',
+      'manage.empty': 'No other plugin registers a sidebar panel yet.',
+      'manage.allExcluded': 'Every plugin is excluded — press Manage to tick one again.',
     };
 
     const CSS = [
@@ -64,6 +76,21 @@ window.__ModuleLoader__.load({
       '.hub-crash code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:18px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}',
       '.hub-crash button{box-sizing:border-box;height:30px;padding:0 12px;border:.5px solid var(--dsw-alias-border-l2);border-radius:9px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12.5px;line-height:18px;cursor:pointer}',
       '.hub-crash button:hover{background:var(--dsw-alias-bg-layer-2)}',
+      '.hub-head-spacer{flex:1}',
+      '.hub-manage-btn{box-sizing:border-box;flex:none;height:28px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:18px;cursor:pointer}',
+      '.hub-manage-btn:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.hub-manage{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}',
+      '.hub-manage-inner{box-sizing:border-box;max-width:720px;margin:0 auto;padding:26px clamp(20px,4vw,40px) 48px;display:flex;flex-direction:column;gap:14px}',
+      '.hub-manage-inner h2{margin:0;font-size:16px;font-weight:600;line-height:22px}',
+      '.hub-manage-inner p{margin:0;color:var(--dsw-alias-label-secondary);font-size:12.5px;line-height:19px}',
+      '.hub-manage-list{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;list-style:none}',
+      '.hub-manage-row{display:flex;align-items:center;gap:10px;padding:10px 12px;border:.5px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1)}',
+      '.hub-manage-item{display:flex;align-items:center;gap:10px;flex:1;min-width:0;cursor:pointer}',
+      '.hub-manage-item input{width:15px;height:15px;margin:0;accent-color:var(--dsw-alias-brand-primary)}',
+      '.hub-manage-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;color:var(--dsw-alias-label-secondary)}',
+      '.hub-manage-name{flex:1;min-width:0;font-size:13px;line-height:19px;overflow-wrap:anywhere}',
+      '.hub-manage-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
+      '.hub-manage-empty{padding:16px 2px;color:var(--dsw-alias-label-tertiary);font-size:12.5px;line-height:19px}',
     ].join('');
 
     /** Sidebar glyph: a stacked-panels mark, drawn with the current text color. */
@@ -216,6 +243,7 @@ window.__ModuleLoader__.load({
     /** Every other plugin's sidebar panel, paired with its `main` entry. */
     function createPanelStore(ctx) {
       let snapshot = [];
+      let allRows = [];
       const listeners = new Set();
       const slots = ctx.slots;
       const available =
@@ -241,7 +269,13 @@ window.__ModuleLoader__.load({
           // A sidebar button without a matching main panel has nothing to embed.
           if (panel === undefined) continue;
           seen.add(id);
-          rows.push({ id, order: entry.options.order ?? 0, label: entry.options.label, panel });
+          rows.push({
+            id,
+            order: entry.options.order ?? 0,
+            label: entry.options.label,
+            icon: entry.component,
+            panel,
+          });
         }
         // order first, id second: a tie must not depend on module load order
         rows.sort((left, right) => left.order - right.order || left.id.localeCompare(right.id));
@@ -250,27 +284,36 @@ window.__ModuleLoader__.load({
       // Tab order: a saved manual order wins; ids the user never moved keep the
       // plugin's own sidebar `order` and are appended after the saved ones, so a
       // newly installed plugin never jumps in front.
-      const storageKey = 'harness-hub.tab-order';
-      const loadOrder = () => {
+      const orderKey = 'harness-hub.tab-order';
+      const excludedKey = 'harness-hub.excluded';
+      const loadList = (key) => {
         try {
-          const raw = window.localStorage.getItem(storageKey);
+          const raw = window.localStorage.getItem(key);
           const parsed = raw === null ? null : JSON.parse(raw);
           return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id !== '') : [];
         } catch {
           return [];
         }
       };
-      let saved = loadOrder();
-      const persist = (ids) => {
+      let saved = loadList(orderKey);
+      let excluded = new Set(loadList(excludedKey));
+      const persistOrder = (ids) => {
         saved = ids;
         try {
-          window.localStorage.setItem(storageKey, JSON.stringify(ids));
+          window.localStorage.setItem(orderKey, JSON.stringify(ids));
         } catch {
           // private mode or a full quota: the order stays for this page
         }
       };
+      const persistExcluded = (set) => {
+        excluded = set;
+        try {
+          window.localStorage.setItem(excludedKey, JSON.stringify([...set]));
+        } catch {
+          // keep the choice for this page even when storage is unavailable
+        }
+      };
       const ordered = (rows) => {
-        const byId = new Map(rows.map((row) => [row.id, row]));
         const position = new Map(saved.map((id, index) => [id, index]));
         const rank = (id) => (position.has(id) ? position.get(id) : saved.length + 1);
         return [...rows].sort((left, right) => {
@@ -283,14 +326,40 @@ window.__ModuleLoader__.load({
         left.length === right.length &&
         left.every((row, index) => {
           const other = right[index];
-          return row.id === other.id && row.order === other.order && row.panel === other.panel;
+          return (
+            row.id === other.id &&
+            row.order === other.order &&
+            row.panel === other.panel &&
+            row.icon === other.icon &&
+            row.excluded === other.excluded
+          );
         });
+      const refresh = (force = false) => {
+        const nextAll = ordered(read()).map((row) => ({ ...row, excluded: excluded.has(row.id) }));
+        const nextTabs = nextAll.filter((row) => !row.excluded);
+        const allChanged = !unchanged(allRows, nextAll);
+        const tabsChanged = !unchanged(snapshot, nextTabs);
+        if (!force && !allChanged && !tabsChanged) return;
+        allRows = nextAll;
+        snapshot = nextTabs;
+        for (const listener of [...listeners]) listener();
+      };
       return {
         available,
         getSnapshot: () => snapshot,
+        getAll: () => allRows,
         subscribe(listener) {
           listeners.add(listener);
           return () => listeners.delete(listener);
+        },
+        /** Exclude or re-include one panel; an excluded panel leaves the tabs and
+         *  keeps its own sidebar row. */
+        setExcluded(id, value) {
+          const next = new Set(excluded);
+          if (value) next.add(id);
+          else next.delete(id);
+          persistExcluded(next);
+          refresh(true);
         },
         /** Move one tab to an index, persist the manual order, and notify. */
         move(id, toIndex) {
@@ -301,16 +370,10 @@ window.__ModuleLoader__.load({
           if (from === target) return;
           ids.splice(from, 1);
           ids.splice(target, 0, id);
-          persist(ids);
-          snapshot = ordered(read());
-          for (const listener of [...listeners]) listener();
+          persistOrder(ids);
+          refresh(true);
         },
-        refresh(force = false) {
-          const next = ordered(read());
-          if (!force && unchanged(snapshot, next)) return;
-          snapshot = next;
-          for (const listener of [...listeners]) listener();
-        },
+        refresh,
       };
     }
 
@@ -405,16 +468,80 @@ window.__ModuleLoader__.load({
         );
     }
 
+    /** The exclusion list: every non-shipped plugin panel, with a checkbox. */
+    function ManagePane({ allRows, panels, t }) {
+      return h(
+        'div',
+        { className: 'hub-manage' },
+        h(
+          'div',
+          { className: 'hub-manage-inner' },
+          h('h2', null, t('manage.title')),
+          h('p', null, t('manage.lead')),
+          allRows.length === 0
+            ? h('p', { className: 'hub-manage-empty' }, t('manage.empty'))
+            : h(
+                'ul',
+                { className: 'hub-manage-list' },
+                allRows.map((row) =>
+                  h(
+                    'li',
+                    { key: row.id, className: 'hub-manage-row' },
+                    h(
+                      'label',
+                      { className: 'hub-manage-item' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: !row.excluded,
+                        'data-plugin-id': row.id,
+                        onChange: (event) => panels.setExcluded(row.id, !event.target.checked),
+                      }),
+                      row.icon === undefined || row.icon === null
+                        ? null
+                        : h(
+                            'span',
+                            { className: 'hub-manage-icon' },
+                            h(HubErrorBoundary, { fallback: null }, h(row.icon, { size: 16, active: false })),
+                          ),
+                      h('span', { className: 'hub-manage-name' }, panelLabel(row.label, row.id)),
+                    ),
+                    h('code', { className: 'hub-manage-id' }, row.id),
+                  ),
+                ),
+              ),
+        ),
+      );
+    }
+
     function createHubPage(ctx, t, panels) {
       return function HubPage(props) {
         const rows = useSyncExternalStore(panels.subscribe, panels.getSnapshot);
+        const allRows = useSyncExternalStore(panels.subscribe, panels.getAll);
         const slot = props !== null && typeof props === 'object' ? props : {};
         const [active, setActive] = useState(rows.length === 0 ? '' : rows[0].id);
+        const [managing, setManaging] = useState(false);
         const [dragging, setDragging] = useState('');
         const [dropTarget, setDropTarget] = useState('');
         const current = rows.some((row) => row.id === active) ? active : (rows[0]?.id ?? '');
         const indexOf = (id) => rows.findIndex((row) => row.id === id);
         const move = (id, toIndex) => panels.move(id, toIndex);
+        const body = managing
+          ? h(ManagePane, { allRows, panels, t })
+          : rows.length === 0
+            ? h('div', { className: 'hub-empty' }, allRows.length > 0 ? t('manage.allExcluded') : t('empty'))
+            : // Every pane stays mounted so switching tabs keeps search, filters,
+              // draft text and scroll positions; only the active one is displayed.
+              rows.map((row) =>
+                h(
+                  'div',
+                  { key: row.id, className: row.id === current ? 'hub-pane' : 'hub-pane hub-pane-hidden' },
+                  h(
+                    HubErrorBoundary,
+                    { fallback: crashedPane(t, ctx, row) },
+                    h(CollectedPane, { ctx, row, slot, t }),
+                  ),
+                ),
+              );
         return h(
           'div',
           { className: 'hub-page' },
@@ -443,7 +570,10 @@ window.__ModuleLoader__.load({
                     'aria-selected': row.id === current,
                     'data-tab-id': row.id,
                     className: classNames.join(' '),
-                    onClick: () => setActive(row.id),
+                    onClick: () => {
+                      setManaging(false);
+                      setActive(row.id);
+                    },
                     onDragStart: (event) => {
                       setDragging(row.id);
                       try {
@@ -474,6 +604,7 @@ window.__ModuleLoader__.load({
                       if (id === '' || id === row.id) return;
                       move(id, index);
                       setActive(id);
+                      setManaging(false);
                     },
                     onDragEnd: () => {
                       setDragging('');
@@ -494,26 +625,19 @@ window.__ModuleLoader__.load({
                 );
               }),
             ),
+            h('span', { className: 'hub-head-spacer' }),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'hub-manage-btn',
+                'aria-pressed': managing,
+                onClick: () => setManaging((value) => !value),
+              },
+              managing ? t('manage.done') : t('manage.open'),
+            ),
           ),
-          h(
-            'div',
-            { className: 'hub-body' },
-            rows.length === 0
-              ? h('div', { className: 'hub-empty' }, t('empty'))
-              : // Every pane stays mounted so switching tabs keeps search, filters,
-                // draft text and scroll positions; only the active one is displayed.
-                rows.map((row) =>
-                  h(
-                    'div',
-                    { key: row.id, className: row.id === current ? 'hub-pane' : 'hub-pane hub-pane-hidden' },
-                    h(
-                      HubErrorBoundary,
-                      { fallback: crashedPane(t, ctx, row) },
-                      h(CollectedPane, { ctx, row, slot, t }),
-                    ),
-                  ),
-                ),
-          ),
+          h('div', { className: 'hub-body' }, body),
         );
       };
     }
