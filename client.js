@@ -39,6 +39,7 @@ window.__ModuleLoader__.load({
       'manage.loading': '正在读取已安装插件…',
       'manage.loadError': '读取已安装插件列表失败：{error}',
       'manage.refresh': '刷新',
+      'manage.refreshing': '刷新中…',
     };
 
     const EN = {
@@ -60,6 +61,7 @@ window.__ModuleLoader__.load({
       'manage.loading': 'Reading installed plugins…',
       'manage.loadError': 'Could not read the installed plugin list: {error}',
       'manage.refresh': 'Refresh',
+      'manage.refreshing': 'Refreshing…',
     };
 
     const CSS = [
@@ -485,8 +487,39 @@ window.__ModuleLoader__.load({
 
     /** Every installed third-party bundle, read from the plugin manager. */
     function createBundleStore(ctx) {
-      let snapshot = { status: 'idle', items: [] };
+      const cacheKey = 'harness-hub.bundle-cache';
+      const freshMs = 30_000;
+      const loadCache = () => {
+        try {
+          const raw = window.localStorage.getItem(cacheKey);
+          if (raw === null) return null;
+          const parsed = JSON.parse(raw);
+          if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.items)) return null;
+          return {
+            items: parsed.items,
+            savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
+          };
+        } catch {
+          return null;
+        }
+      };
+      const saveCache = (items) => {
+        try {
+          window.localStorage.setItem(cacheKey, JSON.stringify({ items, savedAt: Date.now() }));
+        } catch {
+          // storage unavailable: the list still works for this page
+        }
+      };
+      const cached = loadCache();
+      let snapshot = cached === null
+        ? { status: 'idle', items: [] }
+        : { status: 'ready', items: cached.items, stale: Date.now() - cached.savedAt > freshMs };
+      let savedAt = cached?.savedAt ?? 0;
+      let inflight = null;
       const listeners = new Set();
+      const emit = () => {
+        for (const listener of [...listeners]) listener();
+      };
       const localeText = (value) => {
         if (typeof value === 'string') return value;
         if (value !== null && typeof value === 'object') {
@@ -502,36 +535,57 @@ window.__ModuleLoader__.load({
         }
         return '';
       };
-      const refresh = async () => {
-        snapshot = { ...snapshot, status: 'loading' };
-        for (const listener of [...listeners]) listener();
-        const api = ctx.remote?.pluginManager;
-        if (api === undefined || typeof api.listBundles !== 'function') {
-          snapshot = { status: 'ready', items: [] };
-          for (const listener of [...listeners]) listener();
-          return;
-        }
-        try {
-          const answer = await api.listBundles({});
-          const list = answer !== null && typeof answer === 'object' && answer.ok === true ? answer.value : undefined;
-          if (!Array.isArray(list)) throw new Error(answer !== null && typeof answer === 'object' && answer.error ? String(answer.error) : 'listBundles');
-          const items = list
-            .filter((bundle) => bundle && bundle.installed === true && bundle.official !== true && bundle.name !== '@local/harness-hub')
-            .map((bundle) => ({
-              name: bundle.name,
-              title: localeText(bundle.meta?.title) || bundle.name,
-              description: localeText(bundle.meta?.description) || bundle.description || '',
-              icon: typeof bundle.meta?.icon === 'string' ? bundle.meta.icon : '',
-              version: typeof bundle.version === 'string' ? bundle.version : '',
-              enabled: bundle.enabled !== false,
-              rowIds: Array.isArray(bundle.rows) ? bundle.rows.map((row) => row.rowId).filter((id) => typeof id === 'string') : [],
-            }))
-            .sort((left, right) => left.name.localeCompare(right.name));
-          snapshot = { status: 'ready', items };
-        } catch (error) {
-          snapshot = { status: 'error', items: snapshot.items, error: String((error && error.message) || error) };
-        }
-        for (const listener of [...listeners]) listener();
+      const refresh = (force = false) => {
+        // A recent result (or an in-flight call) is reused: opening the manager
+        // twice in a row must not re-read every package from the Host again.
+        if (!force && inflight === null && savedAt !== 0 && Date.now() - savedAt < freshMs) return Promise.resolve();
+        if (inflight !== null) return inflight;
+        inflight = (async () => {
+          const hadItems = snapshot.items.length > 0;
+          snapshot = { ...snapshot, status: 'loading', refreshing: true };
+          emit();
+          const api = ctx.remote?.pluginManager;
+          if (api === undefined || typeof api.listBundles !== 'function') {
+            snapshot = { status: 'ready', items: [], refreshing: false };
+            emit();
+            return;
+          }
+          try {
+            const answer = await api.listBundles({});
+            const list = answer !== null && typeof answer === 'object' && answer.ok === true ? answer.value : undefined;
+            if (!Array.isArray(list)) throw new Error(answer !== null && typeof answer === 'object' && answer.error ? String(answer.error) : 'listBundles');
+            const items = list
+              .filter((bundle) => bundle && bundle.installed === true && bundle.official !== true && bundle.name !== '@local/harness-hub')
+              .map((bundle) => ({
+                name: bundle.name,
+                title: localeText(bundle.meta?.title) || bundle.name,
+                description: localeText(bundle.meta?.description) || bundle.description || '',
+                icon: typeof bundle.meta?.icon === 'string' ? bundle.meta.icon : '',
+                version: typeof bundle.version === 'string' ? bundle.version : '',
+                enabled: bundle.enabled !== false,
+                rowIds: Array.isArray(bundle.rows) ? bundle.rows.map((row) => row.rowId).filter((id) => typeof id === 'string') : [],
+              }))
+              .sort((left, right) => left.name.localeCompare(right.name));
+            savedAt = Date.now();
+            saveCache(items);
+            snapshot = { status: 'ready', items, refreshing: false };
+          } catch (error) {
+            snapshot = {
+              status: hadItems ? 'ready' : 'error',
+              items: snapshot.items,
+              error: String((error && error.message) || error),
+              refreshing: false,
+            };
+          }
+          emit();
+        })().finally(() => {
+          inflight = null;
+        });
+        return inflight;
+      };
+      /** Mark the cache stale so the next open refreshes once. */
+      const invalidate = () => {
+        savedAt = 0;
       };
       return {
         getSnapshot: () => snapshot,
@@ -540,6 +594,7 @@ window.__ModuleLoader__.load({
           return () => listeners.delete(listener);
         },
         refresh,
+        invalidate,
       };
     }
 
@@ -601,14 +656,16 @@ window.__ModuleLoader__.load({
             h('h2', null, t('manage.title')),
             h(
               'button',
-              { type: 'button', className: 'hub-manage-btn', onClick: () => void bundles.refresh() },
-              t('manage.refresh'),
+              { type: 'button', className: 'hub-manage-btn', disabled: state.refreshing === true, onClick: () => void bundles.refresh(true) },
+              state.refreshing === true ? t('manage.refreshing') : t('manage.refresh'),
             ),
           ),
           h('p', null, t('manage.lead')),
           state.status === 'loading' && state.items.length === 0
             ? h('p', { className: 'hub-manage-empty' }, t('manage.loading'))
-            : null,
+            : state.refreshing === true && state.items.length > 0
+              ? h('p', { className: 'hub-manage-empty' }, t('manage.refreshing'))
+              : null,
           state.status === 'error'
             ? h(
                 'p',
@@ -779,13 +836,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'hub-manage-btn',
                 'aria-pressed': managing,
-                onClick: () => {
-                  setManaging((value) => {
-                    const next = !value;
-                    if (next) void bundles.refresh();
-                    return next;
-                  });
-                },
+                onClick: () => setManaging((value) => !value),
               },
               managing ? t('manage.done') : t('manage.open'),
             ),
@@ -827,7 +878,8 @@ window.__ModuleLoader__.load({
           if (ctx.remote !== undefined && typeof ctx.remote.$on === 'function') {
             off = ctx.remote.$on('plugin-manager/changed', () => {
               panels.refresh();
-              void bundles.refresh();
+              bundles.invalidate();
+              void bundles.refresh(true);
             });
           }
         } catch {
