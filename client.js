@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
   id: '@local/harness-hub',
   factory(require) {
     const React = require('react');
-    const { useSyncExternalStore, useState } = React;
+    const { useEffect, useSyncExternalStore, useState } = React;
     const h = React.createElement;
 
     const HUB_ID = 'harness-hub';
@@ -34,6 +34,11 @@ window.__ModuleLoader__.load({
       'manage.lead': '勾选要集成的插件。取消勾选的插件不集成：面板不会出现在页签里，侧栏里它自己的按钮会恢复显示。',
       'manage.empty': '还没有其它插件注册侧栏面板。',
       'manage.allExcluded': '所有插件都已排除，点右上角「管理」重新勾选。',
+      'manage.noPanel': '无侧栏面板',
+      'manage.disabled': '已停用',
+      'manage.loading': '正在读取已安装插件…',
+      'manage.loadError': '读取已安装插件列表失败：{error}',
+      'manage.refresh': '刷新',
     };
 
     const EN = {
@@ -50,6 +55,11 @@ window.__ModuleLoader__.load({
       'manage.lead': 'Tick the plugins to integrate. An unticked plugin is left out: its panel gets no tab, and its own sidebar button comes back.',
       'manage.empty': 'No other plugin registers a sidebar panel yet.',
       'manage.allExcluded': 'Every plugin is excluded — press Manage to tick one again.',
+      'manage.noPanel': 'No sidebar panel',
+      'manage.disabled': 'Disabled',
+      'manage.loading': 'Reading installed plugins…',
+      'manage.loadError': 'Could not read the installed plugin list: {error}',
+      'manage.refresh': 'Refresh',
     };
 
     const CSS = [
@@ -91,6 +101,11 @@ window.__ModuleLoader__.load({
       '.hub-manage-name{flex:1;min-width:0;font-size:13px;line-height:19px;overflow-wrap:anywhere}',
       '.hub-manage-id{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}',
       '.hub-manage-empty{padding:16px 2px;color:var(--dsw-alias-label-tertiary);font-size:12.5px;line-height:19px}',
+      '.hub-manage-icon img{width:16px;height:16px;border-radius:4px;object-fit:cover;display:block}',
+      '.hub-manage-tag{flex:none;padding:0 6px;border-radius:5px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:18px;white-space:nowrap}',
+      '.hub-manage-item input:disabled{cursor:default;opacity:.4}',
+      '.hub-manage-head{display:flex;align-items:center;justify-content:space-between;gap:12px}',
+      '.hub-manage-error{color:var(--dsw-alias-state-error-primary)!important}',
     ].join('');
 
     /** Sidebar glyph: a stacked-panels mark, drawn with the current text color. */
@@ -468,44 +483,175 @@ window.__ModuleLoader__.load({
         );
     }
 
-    /** The exclusion list: every non-shipped plugin panel, with a checkbox. */
-    function ManagePane({ allRows, panels, t }) {
+    /** Every installed third-party bundle, read from the plugin manager. */
+    function createBundleStore(ctx) {
+      let snapshot = { status: 'idle', items: [] };
+      const listeners = new Set();
+      const localeText = (value) => {
+        if (typeof value === 'string') return value;
+        if (value !== null && typeof value === 'object') {
+          let locale = 'zh';
+          try {
+            const current = ctx.locale.getLocale?.();
+            if (current !== null && typeof current === 'object' && typeof current.locale === 'string') locale = current.locale;
+          } catch {
+            // keep the zh fallback
+          }
+          const short = locale.includes('-') ? locale.slice(0, locale.indexOf('-')) : locale;
+          return value[locale] ?? value[short] ?? value.zh ?? value.en ?? Object.values(value)[0] ?? '';
+        }
+        return '';
+      };
+      const refresh = async () => {
+        snapshot = { ...snapshot, status: 'loading' };
+        for (const listener of [...listeners]) listener();
+        const api = ctx.remote?.pluginManager;
+        if (api === undefined || typeof api.listBundles !== 'function') {
+          snapshot = { status: 'ready', items: [] };
+          for (const listener of [...listeners]) listener();
+          return;
+        }
+        try {
+          const answer = await api.listBundles();
+          const list = answer !== null && typeof answer === 'object' && answer.ok === true ? answer.value : undefined;
+          if (!Array.isArray(list)) throw new Error(answer !== null && typeof answer === 'object' && answer.error ? String(answer.error) : 'listBundles');
+          const items = list
+            .filter((bundle) => bundle && bundle.installed === true && bundle.official !== true && bundle.name !== '@local/harness-hub')
+            .map((bundle) => ({
+              name: bundle.name,
+              title: localeText(bundle.meta?.title) || bundle.name,
+              description: localeText(bundle.meta?.description) || bundle.description || '',
+              icon: typeof bundle.meta?.icon === 'string' ? bundle.meta.icon : '',
+              version: typeof bundle.version === 'string' ? bundle.version : '',
+              enabled: bundle.enabled !== false,
+              rowIds: Array.isArray(bundle.rows) ? bundle.rows.map((row) => row.rowId).filter((id) => typeof id === 'string') : [],
+            }))
+            .sort((left, right) => left.name.localeCompare(right.name));
+          snapshot = { status: 'ready', items };
+        } catch (error) {
+          snapshot = { status: 'error', items: snapshot.items, error: String((error && error.message) || error) };
+        }
+        for (const listener of [...listeners]) listener();
+      };
+      return {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        refresh,
+      };
+    }
+
+    /** Match one installed bundle to the sidebar panel it registered. */
+    function panelForBundle(bundle, panelById) {
+      const tail = bundle.name.includes('/') ? bundle.name.slice(bundle.name.lastIndexOf('/') + 1) : bundle.name;
+      if (panelById.has(bundle.name)) return panelById.get(bundle.name);
+      if (panelById.has(tail)) return panelById.get(tail);
+      for (const id of bundle.rowIds) {
+        if (panelById.has(id)) return panelById.get(id);
+      }
+      return undefined;
+    }
+
+    /** The exclusion list: every installed non-shipped plugin, with a checkbox. */
+    function ManagePane({ allRows, bundles, panels, t }) {
+      const state = useSyncExternalStore(bundles.subscribe, bundles.getSnapshot);
+      useEffect(() => {
+        void bundles.refresh();
+      }, [bundles]);
+      const panelById = new Map(allRows.map((row) => [row.id, row]));
+      const claimed = new Set();
+      const entries = [];
+      for (const bundle of state.items) {
+        const panel = panelForBundle(bundle, panelById);
+        if (panel !== undefined) claimed.add(panel.id);
+        entries.push({
+          key: 'bundle:' + bundle.name,
+          name: bundle.name,
+          title: bundle.title,
+          version: bundle.version,
+          icon: bundle.icon,
+          enabled: bundle.enabled,
+          panel,
+        });
+      }
+      // Panels that the bundle listing could not pair with a package still show up.
+      for (const row of allRows) {
+        if (claimed.has(row.id)) continue;
+        entries.push({
+          key: 'panel:' + row.id,
+          name: row.id,
+          title: panelLabel(row.label, row.id),
+          version: '',
+          icon: '',
+          enabled: true,
+          panel: row,
+        });
+      }
       return h(
         'div',
         { className: 'hub-manage' },
         h(
           'div',
           { className: 'hub-manage-inner' },
-          h('h2', null, t('manage.title')),
+          h(
+            'div',
+            { className: 'hub-manage-head' },
+            h('h2', null, t('manage.title')),
+            h(
+              'button',
+              { type: 'button', className: 'hub-manage-btn', onClick: () => void bundles.refresh() },
+              t('manage.refresh'),
+            ),
+          ),
           h('p', null, t('manage.lead')),
-          allRows.length === 0
+          state.status === 'loading' && state.items.length === 0
+            ? h('p', { className: 'hub-manage-empty' }, t('manage.loading'))
+            : null,
+          state.status === 'error'
+            ? h(
+                'p',
+                { className: 'hub-manage-empty hub-manage-error' },
+                t('manage.loadError', { error: state.error }),
+              )
+            : null,
+          entries.length === 0 && state.status !== 'loading'
             ? h('p', { className: 'hub-manage-empty' }, t('manage.empty'))
             : h(
                 'ul',
                 { className: 'hub-manage-list' },
-                allRows.map((row) =>
+                entries.map((entry) =>
                   h(
                     'li',
-                    { key: row.id, className: 'hub-manage-row' },
+                    { key: entry.key, className: 'hub-manage-row' },
                     h(
                       'label',
                       { className: 'hub-manage-item' },
                       h('input', {
                         type: 'checkbox',
-                        checked: !row.excluded,
-                        'data-plugin-id': row.id,
-                        onChange: (event) => panels.setExcluded(row.id, !event.target.checked),
+                        disabled: entry.panel === undefined,
+                        checked: entry.panel === undefined ? false : !entry.panel.excluded,
+                        'data-plugin-id': entry.panel === undefined ? entry.name : entry.panel.id,
+                        onChange: (event) => {
+                          if (entry.panel === undefined) return;
+                          panels.setExcluded(entry.panel.id, !event.target.checked);
+                        },
                       }),
-                      row.icon === undefined || row.icon === null
-                        ? null
-                        : h(
-                            'span',
-                            { className: 'hub-manage-icon' },
-                            h(HubErrorBoundary, { fallback: null }, h(row.icon, { size: 16, active: false })),
-                          ),
-                      h('span', { className: 'hub-manage-name' }, panelLabel(row.label, row.id)),
+                      entry.icon !== ''
+                        ? h('span', { className: 'hub-manage-icon' }, h('img', { src: entry.icon, alt: '' }))
+                        : entry.panel?.icon !== undefined && entry.panel?.icon !== null
+                          ? h(
+                              'span',
+                              { className: 'hub-manage-icon' },
+                              h(HubErrorBoundary, { fallback: null }, h(entry.panel.icon, { size: 16, active: false })),
+                            )
+                          : null,
+                      h('span', { className: 'hub-manage-name' }, entry.title),
+                      entry.panel === undefined ? h('span', { className: 'hub-manage-tag' }, t('manage.noPanel')) : null,
+                      entry.enabled ? null : h('span', { className: 'hub-manage-tag' }, t('manage.disabled')),
                     ),
-                    h('code', { className: 'hub-manage-id' }, row.id),
+                    h('code', { className: 'hub-manage-id' }, entry.name),
                   ),
                 ),
               ),
@@ -513,7 +659,8 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function createHubPage(ctx, t, panels) {
+
+    function createHubPage(ctx, t, panels, bundles) {
       return function HubPage(props) {
         const rows = useSyncExternalStore(panels.subscribe, panels.getSnapshot);
         const allRows = useSyncExternalStore(panels.subscribe, panels.getAll);
@@ -526,7 +673,7 @@ window.__ModuleLoader__.load({
         const indexOf = (id) => rows.findIndex((row) => row.id === id);
         const move = (id, toIndex) => panels.move(id, toIndex);
         const body = managing
-          ? h(ManagePane, { allRows, panels, t })
+          ? h(ManagePane, { allRows, bundles, panels, t })
           : rows.length === 0
             ? h('div', { className: 'hub-empty' }, allRows.length > 0 ? t('manage.allExcluded') : t('empty'))
             : // Every pane stays mounted so switching tabs keeps search, filters,
@@ -632,7 +779,13 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 className: 'hub-manage-btn',
                 'aria-pressed': managing,
-                onClick: () => setManaging((value) => !value),
+                onClick: () => {
+                  setManaging((value) => {
+                    const next = !value;
+                    if (next) void bundles.refresh();
+                    return next;
+                  });
+                },
               },
               managing ? t('manage.done') : t('manage.open'),
             ),
@@ -643,8 +796,8 @@ window.__ModuleLoader__.load({
     }
 
     /** Registers a boundary above the page so the panel never goes blank. */
-    function createHubShell(ctx, t, panels) {
-      const HubPage = createHubPage(ctx, t, panels);
+    function createHubShell(ctx, t, panels, bundles) {
+      const HubPage = createHubPage(ctx, t, panels, bundles);
       return function HubShell(props) {
         return h(HubErrorBoundary, { fallback: crashedPane(t) }, h(HubPage, props));
       };
@@ -668,7 +821,23 @@ window.__ModuleLoader__.load({
         };
       }, 'harness-hub: collected sidebar panels');
 
-      const HubShell = createHubShell(ctx, t, panels);
+      ctx.effect(() => {
+        let off = () => {};
+        try {
+          if (ctx.remote !== undefined && typeof ctx.remote.$on === 'function') {
+            off = ctx.remote.$on('plugin-manager/changed', () => {
+              panels.refresh();
+              void bundles.refresh();
+            });
+          }
+        } catch {
+          // change events are optional; the list still refreshes on demand
+        }
+        return typeof off === 'function' ? off : () => {};
+      }, 'harness-hub: bundle list changes');
+
+      const bundles = createBundleStore(ctx);
+      const HubShell = createHubShell(ctx, t, panels, bundles);
 
       ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: HUB_ID, locale: NS }, HubShell));
 
@@ -690,7 +859,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale', 'layout'],
+      inject: ['slots', 'locale', 'layout', 'remote', 'remote.pluginManager'],
       apply,
     };
   },
